@@ -1,4 +1,5 @@
 import FormData from "form-data";
+import JSONBig from "json-bigint";
 import fs from "node:fs/promises";
 import { ZaloApiError } from "../Errors/ZaloApiError.js";
 import { ThreadType, type TMessage, type AttachmentSource } from "../models/index.js";
@@ -13,14 +14,66 @@ import {
     resolveResponse,
 } from "../utils.js";
 
-export type SendMessageResult = {
-    msgId: number;
+export type SendMessageResult<Id extends number | string = number> = {
+    msgId: Id;
+    /** Exact decimal ID when a legacy numeric result exceeded Number.MAX_SAFE_INTEGER. */
+    msgIdExact?: string;
 };
 
-export type SendMessageResponse = {
-    message: SendMessageResult | null;
-    attachment: SendMessageResult[];
+export type SendMessageResponse<Id extends number | string = number> = {
+    message: SendMessageResult<Id> | null;
+    attachment: SendMessageResult<Id>[];
 };
+
+type Receipt = SendMessageResult<string | number>;
+export type SendMessageOptions = {
+    receiptMode?: "legacy" | "exact";
+    /** Cancellation of a text-only send. After dispatch a timeout can leave delivery uncertain. */
+    signal?: AbortSignal;
+};
+
+export class ZaloPartialSendError extends ZaloApiError {
+    constructor(
+        public readonly confirmed: {
+            message: Receipt | null;
+            /** Index in the prepared attachment requests (the same order as attachment on success). */
+            attachment: { index: number; receipt: Receipt }[];
+        },
+        cause: unknown,
+    ) {
+        super("Some parts of the message were accepted; reconcile before resending", undefined, {
+            phase: "response",
+            cause,
+        });
+        this.name = "ZaloPartialSendError";
+    }
+}
+
+const numericId = Symbol("exact numeric msgId");
+const lossless = JSONBig({ storeAsString: true });
+
+function parseReceiptEnvelope(text: string) {
+    const envelope = JSON.parse(text);
+    // Preserve the original shape and numeric types for unrelated fields. Only numeric
+    // receipts need a second parse before their original digits are lost to JSON.parse.
+    if (typeof envelope?.data?.msgId === "number") {
+        envelope.data[numericId] = lossless.parse(text).data.msgId;
+    }
+    return envelope;
+}
+
+function readReceipt(data: unknown, mode: SendMessageOptions["receiptMode"]): Receipt {
+    const receipt = data as (Receipt & { [numericId]?: unknown }) | null;
+    const raw = receipt?.[numericId] ?? receipt?.msgId;
+    const id = typeof raw === "number" && Number.isSafeInteger(raw) && raw > 0 ? String(raw) : raw;
+    if (!receipt || typeof id !== "string" || !/^\d+$/.test(id) || !/[1-9]/.test(id)) {
+        throw new ZaloApiError("Zalo returned no valid message ID; delivery is unknown", undefined, { phase: "response" });
+    }
+    delete receipt[numericId];
+    if (mode === "exact") return { ...receipt, msgId: id };
+    if (typeof receipt.msgId === "number" && !Number.isSafeInteger(receipt.msgId)) return { ...receipt, msgIdExact: id };
+    return receipt;
+}
 
 export type SendMessageQuote = {
     content: TMessage["content"];
@@ -213,26 +266,16 @@ export const sendMessageFactory = apiFactory()((api, ctx, utils) => {
         return Date.now();
     }
 
-    async function send(data: SendType | SendType[]): Promise<SendMessageResult[]> {
-        if (!Array.isArray(data)) data = [data];
-
-        const requests: Promise<SendMessageResult>[] = [];
-
-        for (const each of data) {
-            requests.push(
-                (async () => {
-                    const response = await utils.request(each.url, {
-                        method: "POST",
-                        body: each.body,
-                        headers: each.headers,
-                    });
-
-                    return await resolveResponse<SendMessageResult>(ctx, response);
-                })(),
-            );
-        }
-
-        return await Promise.all(requests);
+    async function send(data: SendType, options: SendMessageOptions): Promise<Receipt> {
+        options.signal?.throwIfAborted();
+        const response = await utils.request(data.url, {
+            method: "POST",
+            body: data.body,
+            headers: data.headers,
+            signal: options.signal,
+        });
+        const receipt = await resolveResponse(ctx, response, undefined, true, parseReceiptEnvelope);
+        return readReceipt(receipt, options.receiptMode);
     }
 
     async function upthumb(source: AttachmentSource, url: string): Promise<UpthumbType> {
@@ -606,15 +649,35 @@ export const sendMessageFactory = apiFactory()((api, ctx, utils) => {
      * @param message Message content
      * @param threadId group or user id
      * @param type Message type (User or Group)
-     * @param quote Message or GroupMessage instance (optional), used for quoting
+     * @param options Use exact receipts for decimal string IDs, or pass a signal for a text-only send.
      *
      * @throws {ZaloApiError | ZaloApiMissingImageMetadataGetter}
      */
-    return async function sendMessage(
+    function sendMessage(
+        message: MessageContent | string,
+        threadId: string,
+        type: ThreadType | undefined,
+        options: SendMessageOptions & { receiptMode: "exact" },
+    ): Promise<SendMessageResponse<string>>;
+    function sendMessage(
+        message: MessageContent | string,
+        threadId: string,
+        type?: ThreadType,
+        options?: SendMessageOptions & { receiptMode?: "legacy" },
+    ): Promise<SendMessageResponse>;
+    function sendMessage(
+        message: MessageContent | string,
+        threadId: string,
+        type: ThreadType | undefined,
+        options: SendMessageOptions,
+    ): Promise<SendMessageResponse<number | string>>;
+    async function sendMessage(
         message: MessageContent | string,
         threadId: string,
         type: ThreadType = ThreadType.User,
-    ) {
+        options: SendMessageOptions = {},
+    ): Promise<SendMessageResponse<number | string>> {
+        options.signal?.throwIfAborted();
         if (!message) throw new ZaloApiError("Missing message content");
         if (!threadId) throw new ZaloApiError("Missing threadId");
         if (typeof message == "string") message = { msg: message };
@@ -632,43 +695,47 @@ export const sendMessageFactory = apiFactory()((api, ctx, utils) => {
         if (attachments && isExceedMaxFile(attachments.length))
             throw new ZaloApiError("Exceed maximum file of " + sharefile.max_file);
 
-        const responses: {
-            message: SendMessageResult | null;
-            attachment: SendMessageResult[];
-        } = {
-            message: null,
-            attachment: [],
-        };
+        if (attachments?.length && options.signal) {
+            throw new ZaloApiError("AbortSignal is supported for text-only sendMessage calls");
+        }
 
-        if (attachments && attachments.length > 0) {
+        const responses: SendMessageResponse<number | string> = { message: null, attachment: [] };
+        if (!attachments?.length) {
+            responses.message = await send(await handleMessage(message, threadId, type), options);
+            return responses;
+        }
+
+        const confirmed: { index: number; receipt: Receipt }[] = [];
+        try {
             const firstExtFile = getFileExtension(
                 typeof attachments[0] == "string" ? attachments[0] : attachments[0].filename,
             );
-            const isSingleFile = attachments.length == 1;
-
-            const canBeDesc = isSingleFile && ["jpg", "jpeg", "png", "webp"].includes(firstExtFile);
-            if ((!canBeDesc && msg.length > 0) || (msg.length > 0 && quote)) {
-                // send message and attachment separately
-                await handleMessage(message, threadId, type).then(async (data) => {
-                    responses.message = (await send(data))[0];
-                });
+            const canBeDesc = attachments.length == 1 && ["jpg", "jpeg", "png", "webp"].includes(firstExtFile);
+            if (msg.length > 0 && (!canBeDesc || quote)) {
+                responses.message = await send(await handleMessage(message, threadId, type), options);
                 msg = "";
                 mentions = undefined;
             }
-            const handledData = await handleAttachment(
-                { msg, mentions, attachments, quote, ttl, styles, urgency },
-                threadId,
-                type,
-            );
-            responses.attachment = await send(handledData);
-            msg = "";
-        }
 
-        if (msg.length > 0) {
-            const handledData = await handleMessage(message, threadId, type);
-            responses.message = (await send(handledData))[0];
+            const requests = await handleAttachment({ msg, mentions, attachments, quote, ttl, styles, urgency }, threadId, type);
+            if (requests.length !== attachments.length) {
+                throw new ZaloApiError("Missing attachment after upload");
+            }
+            const outcomes = await Promise.allSettled(requests.map((request) => send(request, options)));
+            for (const [index, outcome] of outcomes.entries()) {
+                if (outcome.status === "fulfilled") confirmed.push({ index, receipt: outcome.value });
+            }
+            const failed = outcomes.find((outcome) => outcome.status === "rejected");
+            if (failed?.status === "rejected") throw failed.reason;
+            responses.attachment = confirmed.map(({ receipt }) => receipt);
+            return responses;
+        } catch (error) {
+            if (responses.message || confirmed.length) {
+                throw new ZaloPartialSendError({ message: responses.message, attachment: confirmed }, error);
+            }
+            throw error;
         }
+    }
 
-        return responses;
-    };
+    return sendMessage;
 });

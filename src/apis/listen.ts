@@ -55,8 +55,12 @@ export enum CloseReason {
     KickConnection = 3003,
 }
 
+const terminalCloseReasons = new Set([CloseReason.ManualClosure, CloseReason.DuplicateConnection, CloseReason.KickConnection]);
+
 interface ListenerEvents {
     connected: [];
+    /** The socket has received its first session key. No key is passed to subscribers. */
+    ready: [];
     disconnected: [code: CloseReason, reason: string];
     closed: [code: CloseReason, reason: string];
     error: [error: unknown];
@@ -81,6 +85,9 @@ export class Listener extends EventEmitter<ListenerEvents> {
     private userAgent: string;
 
     private ws: WebSocket | null;
+    private connectionGeneration = 0;
+    private stopRequested = false;
+    private reconnectTimer?: ReturnType<typeof setTimeout>;
     private retryCount: Record<
         string,
         {
@@ -168,13 +175,15 @@ export class Listener extends EventEmitter<ListenerEvents> {
     }
 
     private canRetry(code: CloseReason) {
+        if (terminalCloseReasons.has(code)) return false;
         if (!this.ctx.settings.features.socket.close_and_retry_codes.includes(code)) return false;
-        if (this.retryCount[code.toString()].count >= this.retryCount[code.toString()].max) return false;
-        this.retryCount[code.toString()].count++;
+        const retry = this.retryCount[code];
+        if (!retry || retry.count >= retry.max) return false;
 
-        const { count, max, times } = this.retryCount[code.toString()];
-        const retryTime = count - 1 < times.length ? times[count - 1] : times[times.length - 1];
-        logger(this.ctx).verbose(`Retry for code ${code} in ${retryTime}ms (${count}/${max})`);
+        const { count, max, times } = retry;
+        retry.count++;
+        const retryTime = times[Math.min(count, times.length - 1)];
+        logger(this.ctx).verbose(`Retry for code ${code} in ${retryTime}ms (${retry.count}/${max})`);
 
         return retryTime;
     }
@@ -196,6 +205,7 @@ export class Listener extends EventEmitter<ListenerEvents> {
 
     public start({ retryOnClose = false }: { retryOnClose?: boolean } = {}) {
         if (this.ws) throw new ZaloApiError("Already started");
+        this.cancelReconnect();
 
         const ws = new WebSocket(this.wsURL, {
             headers: {
@@ -214,77 +224,100 @@ export class Listener extends EventEmitter<ListenerEvents> {
             },
             agent: this.ctx.options.agent
         });
+        const generation = ++this.connectionGeneration;
+        const isCurrentSocket = () => this.ws === ws;
+        let terminalClose: CloseReason | undefined;
         this.ws = ws;
+        this.stopRequested = false;
 
         ws.onopen = () => {
+            if (!isCurrentSocket()) return;
             this.onConnectedCallback();
-            this.emit("connected");
+            if (isCurrentSocket()) this.emit("connected");
         };
 
         ws.onclose = (event) => {
+            if (generation !== this.connectionGeneration) return;
+            const socketCode = terminalClose ?? (event.code as CloseReason);
+            const code = this.stopRequested && !terminalCloseReasons.has(socketCode) ? CloseReason.ManualClosure : socketCode;
+            const reason = event.reason;
             this.reset();
-            this.emit("disconnected", event.code as CloseReason, event.reason);
-            const retry = retryOnClose && this.canRetry(event.code as CloseReason);
-            if (retry && retryOnClose) {
-                const shouldRotate = this.shouldRotate(event.code as CloseReason);
-                if (shouldRotate) {
-                    this.rotateEndpoint();
-                }
-                setTimeout(() => {
+            this.emit("disconnected", code, reason);
+            if (generation !== this.connectionGeneration) return;
+
+            const retry = retryOnClose && !this.stopRequested && this.canRetry(code);
+            if (retry) {
+                if (this.shouldRotate(code)) this.rotateEndpoint();
+                this.reconnectTimer = setTimeout(() => {
+                    this.reconnectTimer = undefined;
                     this.start({ retryOnClose: true });
                 }, retry);
             } else {
-                this.onClosedCallback(event.code, event.reason);
-                this.emit("closed", event.code as CloseReason, event.reason);
+                const finalCode = this.stopRequested && !terminalCloseReasons.has(code) ? CloseReason.ManualClosure : code;
+                this.notifyClosed(finalCode, reason);
             }
         };
 
         ws.onerror = (event) => {
+            if (!isCurrentSocket()) return;
             this.onErrorCallback(event);
-            this.emit("error", event);
+            if (isCurrentSocket()) this.emit("error", event);
         };
 
         ws.onmessage = async (event) => {
             const { data } = event;
-            if (!(data instanceof Buffer)) return;
-
-            const encodedHeader = data.subarray(0, 4);
-            const [version, cmd, subCmd] = getHeader(encodedHeader);
+            if (!isCurrentSocket() || !(data instanceof Buffer)) return;
 
             try {
+                const [version, cmd, subCmd] = getHeader(data.subarray(0, 4));
                 const dataToDecode = data.subarray(4);
                 const decodedData = new TextDecoder("utf-8").decode(dataToDecode);
                 if (decodedData.length == 0) return;
 
                 const parsed = JSON.parse(decodedData);
 
-                if (version == 1 && cmd == 1 && subCmd == 1 && hasOwn(parsed, "key")) {
+                if (version == 1 && cmd == 3000 && subCmd == 0) {
+                    terminalClose = CloseReason.DuplicateConnection;
+                    logger(this.ctx).error("Another connection is opened, closing this one");
+                    ws.close(terminalClose);
+                    return;
+                }
+
+                if (version == 1 && cmd == 1 && subCmd == 1 && typeof parsed?.key === "string" && parsed.key.length > 0) {
+                    const firstKey = this.cipherKey === undefined;
                     this.cipherKey = parsed.key;
-                    this.emit("cipher_key", parsed.key);
 
                     if (this.pingInterval) clearInterval(this.pingInterval);
 
-                    const ping = () => {
-                        const payload = {
-                            version: 1,
-                            cmd: 2,
-                            subCmd: 1,
-                            data: { eventId: Date.now() },
-                        };
-                        this.sendWs(payload, false);
-                    };
-
                     this.pingInterval = setInterval(() => {
-                        ping();
+                        if (!isCurrentSocket() || ws.readyState !== WebSocket.OPEN) return;
+                        this.sendWs(
+                            {
+                                version: 1,
+                                cmd: 2,
+                                subCmd: 1,
+                                data: { eventId: Date.now() },
+                            },
+                            false,
+                        );
                     }, this.ctx.settings.features.socket.ping_interval);
+
+                    this.emit("cipher_key", parsed.key);
+                    if (firstKey && isCurrentSocket()) this.emit("ready");
                 }
 
-                if (this.pendingRequests.size > 0) await this.resolvePendingRequest(cmd, parsed);
+                if (!isCurrentSocket()) return;
+                if (this.pendingRequests.size > 0) {
+                    await this.resolvePendingRequest(cmd, parsed);
+                    if (!isCurrentSocket()) return;
+                }
 
-                if (version == 1 && ([501, 551].includes(cmd)) && subCmd == 0) {
+                if (version == 1 && [501, 551].includes(cmd) && subCmd == 0) {
                     const parsedData = (await decodeEventData(parsed, this.cipherKey)).data;
+                    if (!isCurrentSocket()) return;
                     const { msgs } = parsedData;
                     for (const msg of msgs) {
+                        if (!isCurrentSocket()) return;
                         if (typeof msg.content == "object" && hasOwn(msg.content, "deleteMsg")) {
                             const undoObject = new Undo(this.ctx.uid, msg, false);
                             if (undoObject.isSelf && !this.selfListen) continue;
@@ -293,15 +326,17 @@ export class Listener extends EventEmitter<ListenerEvents> {
                             const messageObject = new UserMessage(this.ctx.uid, msg);
                             if (messageObject.isSelf && !this.selfListen) continue;
                             this.onMessageCallback(messageObject);
-                            this.emit("message", messageObject);
+                            if (isCurrentSocket()) this.emit("message", messageObject);
                         }
                     }
                 }
 
                 if (version == 1 && cmd == 521 && subCmd == 0) {
                     const parsedData = (await decodeEventData(parsed, this.cipherKey)).data;
+                    if (!isCurrentSocket()) return;
                     const { groupMsgs } = parsedData;
                     for (const msg of groupMsgs) {
+                        if (!isCurrentSocket()) return;
                         if (typeof msg.content == "object" && hasOwn(msg.content, "deleteMsg")) {
                             const undoObject = new Undo(this.ctx.uid, msg, true);
                             if (undoObject.isSelf && !this.selfListen) continue;
@@ -310,15 +345,17 @@ export class Listener extends EventEmitter<ListenerEvents> {
                             const messageObject = new GroupMessage(this.ctx.uid, msg);
                             if (messageObject.isSelf && !this.selfListen) continue;
                             this.onMessageCallback(messageObject);
-                            this.emit("message", messageObject);
+                            if (isCurrentSocket()) this.emit("message", messageObject);
                         }
                     }
                 }
 
                 if (version == 1 && cmd == 601 && subCmd == 0) {
                     const parsedData = (await decodeEventData(parsed, this.cipherKey)).data;
+                    if (!isCurrentSocket()) return;
                     const { controls } = parsedData;
                     for (const control of controls) {
+                        if (!isCurrentSocket()) return;
                         if (control.content.act_type == "file_done") {
                             const data = {
                                 fileUrl: control.content.data.url,
@@ -392,6 +429,7 @@ export class Listener extends EventEmitter<ListenerEvents> {
 
                 if (cmd == 612) {
                     const parsedData = (await decodeEventData(parsed, this.cipherKey)).data;
+                    if (!isCurrentSocket()) return;
                     const { reacts, reactGroups } = parsedData;
 
                     for (const react of reacts) {
@@ -413,6 +451,7 @@ export class Listener extends EventEmitter<ListenerEvents> {
 
                 if (cmd == 610 || cmd == 611) {
                     const parsedData = (await decodeEventData(parsed, this.cipherKey)).data;
+                    if (!isCurrentSocket()) return;
                     const isGroup = cmd == 611;
 
                     const reacts = parsedData[isGroup ? "reactGroups" : "reacts"] as TReaction[];
@@ -423,6 +462,7 @@ export class Listener extends EventEmitter<ListenerEvents> {
 
                 if (cmd == 510 && subCmd == 1) {
                     const parsedData = (await decodeEventData(parsed, this.cipherKey)).data;
+                    if (!isCurrentSocket()) return;
                     const msgs = parsedData.msgs as TMessage[];
                     const responseMsgs = msgs.map((msg) => new UserMessage(this.ctx.uid, msg));
                     this.emit("old_messages", responseMsgs, ThreadType.User);
@@ -430,6 +470,7 @@ export class Listener extends EventEmitter<ListenerEvents> {
 
                 if (cmd == 511 && subCmd == 1) {
                     const parsedData = (await decodeEventData(parsed, this.cipherKey)).data;
+                    if (!isCurrentSocket()) return;
                     const groupMsgs = parsedData.groupMsgs as TGroupMessage[];
                     const responseMsgs = groupMsgs.map((msg) => new GroupMessage(this.ctx.uid, msg));
                     this.emit("old_messages", responseMsgs, ThreadType.Group);
@@ -437,6 +478,7 @@ export class Listener extends EventEmitter<ListenerEvents> {
 
                 if (cmd == 602 && subCmd == 0) {
                     const parsedData = (await decodeEventData(parsed, this.cipherKey)).data;
+                    if (!isCurrentSocket()) return;
                     const { actions } = parsedData;
 
                     for (const action of actions) {
@@ -458,6 +500,7 @@ export class Listener extends EventEmitter<ListenerEvents> {
 
                 if (cmd == 502 && subCmd == 0) {
                     const parsedData = (await decodeEventData(parsed, this.cipherKey)).data;
+                    if (!isCurrentSocket()) return;
                     const { delivereds: deliveredMsgs, seens: seenMsgs } = parsedData;
 
                     if (Array.isArray(deliveredMsgs) && deliveredMsgs.length > 0) {
@@ -473,6 +516,7 @@ export class Listener extends EventEmitter<ListenerEvents> {
 
                 if (cmd == 522 && subCmd == 0) {
                     const parsedData = (await decodeEventData(parsed, this.cipherKey)).data;
+                    if (!isCurrentSocket()) return;
                     const { delivereds: deliveredMsgs, groupSeens: groupSeenMsgs } = parsedData;
 
                     if (Array.isArray(deliveredMsgs) && deliveredMsgs.length > 0) {
@@ -490,24 +534,25 @@ export class Listener extends EventEmitter<ListenerEvents> {
                         this.emit("seen_messages", seenObjects);
                     }
                 }
-
-                if (version == 1 && cmd == 3000 && subCmd == 0) {
-                    logger(this.ctx).error();
-                    logger(this.ctx).error("Another connection is opened, closing this one");
-                    logger(this.ctx).error();
-                    if (ws.readyState !== WebSocket.CLOSED) ws.close(CloseReason.DuplicateConnection);
-                }
             } catch (error) {
+                if (!isCurrentSocket()) return;
                 this.onErrorCallback(error);
-                this.emit("error", error);
+                if (isCurrentSocket()) this.emit("error", error);
             }
         };
     }
 
     public stop() {
-        if (this.ws) {
-            this.ws.close(CloseReason.ManualClosure);
+        this.stopRequested = true;
+        const waitingToReconnect = this.reconnectTimer !== undefined;
+        this.cancelReconnect();
+
+        const ws = this.ws;
+        if (ws) {
             this.reset();
+            ws.close(CloseReason.ManualClosure);
+        } else if (waitingToReconnect) {
+            this.notifyClosed(CloseReason.ManualClosure, "");
         }
     }
 
@@ -593,6 +638,7 @@ export class Listener extends EventEmitter<ListenerEvents> {
         if (!entry) return;
 
         const [id, pending] = entry;
+        if (this.pendingRequests.get(id) !== pending) return;
         clearTimeout(pending.timer);
         this.pendingRequests.delete(id);
 
@@ -631,10 +677,22 @@ export class Listener extends EventEmitter<ListenerEvents> {
         this.sendWs(payload);
     }
 
+    private cancelReconnect() {
+        if (this.reconnectTimer !== undefined) clearTimeout(this.reconnectTimer);
+        this.reconnectTimer = undefined;
+    }
+
+    private notifyClosed(code: CloseReason, reason: string) {
+        const generation = this.connectionGeneration;
+        this.onClosedCallback(code, reason);
+        if (generation === this.connectionGeneration) this.emit("closed", code, reason);
+    }
+
     private reset() {
         this.ws = null;
         this.cipherKey = undefined;
         if (this.pingInterval) clearInterval(this.pingInterval);
+        this.pingInterval = undefined;
 
         for (const [id, pending] of this.pendingRequests) {
             clearTimeout(pending.timer);

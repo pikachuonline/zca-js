@@ -42,11 +42,6 @@ export const findUserFactory = apiFactory<FindUserResponse>()((api, ctx, utils) 
             }),
         );
 
-        return utils.resolve(response, (result) => {
-            if (result.error && result.error.code != 216)
-                throw new ZaloApiError(result.error.message, result.error.code);
-
-            return result.data as FindUserResponse;
-        });
+        return utils.resolve(response);
     };
 });

@@ -8,6 +8,24 @@
 
 ---
 
+## Delivery diagnostics in the center build
+
+This local build is based on v2.4.0. Use exact receipts when storing a message ID. Keeping the ID as a string preserves all digits even when the server encodes a large ID as a JSON number.
+
+```js
+const receipt = await api.sendMessage(text, threadId, ThreadType.User, {
+    receiptMode: "exact",
+    signal: AbortSignal.timeout(30_000),
+});
+const messageId = receipt.message.msgId;
+```
+
+An HTTP acknowledgement establishes acceptance. The listener reports delivery and seen events separately. If the send times out after dispatch, reconcile the queued item before deciding whether another send is needed. A missing or malformed acknowledgement raises a response error. The text-only send accepts an optional abort signal. For a compound send, `ZaloPartialSendError.confirmed` records acknowledged parts and `cause` gives the underlying failure.
+
+HTTP errors expose `status` and the original `retryAfter` header when available. A service rejection includes `providerCode`. Inspect `phase` to distinguish HTTP, provider, response decoding, and transport failures. Errors originating at the transport retain their underlying cause.
+
+The listener emits `connected` on transport open and a payload-free `ready` once the session handshake completes. Calling `stop()` cancels a pending reconnect. Duplicate-session and kick closures are terminal for the listener's internal retry loop.
+
 ## Table of Contents
 
 -   [Installation](#installation)

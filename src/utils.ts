@@ -8,7 +8,7 @@ import toughCookie from "tough-cookie";
 import JSONBig from "json-bigint";
 
 import { isContextSession, type ContextSession, type ContextBase } from "./context.js";
-import { ZaloApiError, ZaloApiMissingImageMetadataGetter } from "./Errors/index.js";
+import { ZaloApiError, type ZaloApiErrorDetails, ZaloApiMissingImageMetadataGetter } from "./Errors/index.js";
 import { FriendEventType } from "./models/FriendEvent.js";
 import { GroupEventType } from "./models/GroupEvent.js";
 import type { API } from "./zalo.js";
@@ -309,7 +309,14 @@ export async function request(ctx: ContextBase, url: string, options?: RequestIn
         } : { agent: ctx.options.agent }),
     };
 
-    const response = await ctx.options.polyfill(url, _options);
+    let response: Response;
+    try {
+        response = await ctx.options.polyfill(url, _options);
+    } catch (cause) {
+        if (cause instanceof ZaloApiError) throw cause;
+        const message = cause instanceof Error ? cause.message : "Request failed";
+        throw new ZaloApiError(message, undefined, { phase: "transport", cause });
+    }
     const setCookieRaw = response.headers.get("set-cookie");
     if (setCookieRaw && !raw) {
         // Use getSetCookie() (Node.js 18+) to properly parse multi-cookie headers.
@@ -618,63 +625,66 @@ export function getFriendEventType(act: string) {
 
 type ZaloResponse<T> = {
     data: T | null;
-    error: {
-        message: string;
-        code?: number;
-    } | null;
+    error: { message: string; code?: number; details: ZaloApiErrorDetails } | null;
 };
 
-export async function handleZaloResponse<T = unknown>(ctx: ContextSession, response: Response, isEncrypted = true) {
-    const result: ZaloResponse<T> = {
-        data: null,
-        error: null,
-    };
+type ResponseParser = (text: string) => unknown;
 
+type ResponseEnvelope = { error_code: number | string; error_message?: string; data?: unknown };
+
+function responseEnvelope(value: unknown): ResponseEnvelope {
+    if (value === null || typeof value !== "object" || !("error_code" in value)) {
+        throw new Error("Missing response error code");
+    }
+    const code = value.error_code;
+    const numeric = typeof code === "number" || (typeof code === "string" && /^-?\d+$/.test(code));
+    if (!numeric || !Number.isSafeInteger(Number(code))) {
+        throw new Error("Invalid response error code");
+    }
+    return value as ResponseEnvelope;
+}
+
+export async function handleZaloResponse<T = unknown>(
+    ctx: ContextSession,
+    response: Response,
+    isEncrypted = true,
+    parseJson?: ResponseParser,
+): Promise<ZaloResponse<T>> {
+    const metadata = { status: response.status, retryAfter: response.headers.get("retry-after") ?? undefined };
     if (!response.ok) {
-        result.error = {
-            message: "Request failed with status code " + response.status,
+        return {
+            data: null,
+            error: { message: "Request failed with status code " + response.status, details: { ...metadata, phase: "http" } },
         };
-        return result;
     }
 
     try {
-        const jsonData: {
-            error_code: number;
-            error_message: string;
-            data: string;
-        } = await response.json();
-
-        if (jsonData.error_code != 0) {
-            result.error = {
-                message: jsonData.error_message,
-                code: jsonData.error_code,
-            };
-            return result;
+        let envelope = responseEnvelope(parseJson ? parseJson(await response.text()) : await response.json());
+        if (Number(envelope.error_code) === 0 && isEncrypted) {
+            if (typeof envelope.data !== "string") throw new Error("Missing encrypted response");
+            const decoded = decodeAES(ctx.secretKey!, envelope.data);
+            if (!decoded) throw new Error("Invalid encrypted response");
+            envelope = responseEnvelope((parseJson ?? JSON.parse)(decoded));
         }
-
-        const decodedData: {
-            error_code: number;
-            error_message: string;
-            data: T;
-        } = isEncrypted ? JSON.parse(decodeAES(ctx.secretKey!, jsonData.data)!) : jsonData;
-
-        if (decodedData.error_code != 0) {
-            result.error = {
-                message: decodedData.error_message,
-                code: decodedData.error_code,
+        const code = Number(envelope.error_code);
+        if (code !== 0) {
+            return {
+                data: null,
+                error: {
+                    message: envelope.error_message ?? "",
+                    code,
+                    details: { ...metadata, phase: "provider", providerCode: code },
+                },
             };
-            return result;
         }
-
-        result.data = decodedData.data;
-    } catch (error) {
-        logger(ctx).error("Failed to parse response data:", error);
-        result.error = {
-            message: "Failed to parse response data",
+        return { data: envelope.data as T, error: null };
+    } catch (cause) {
+        logger(ctx).error("Failed to parse response data");
+        return {
+            data: null,
+            error: { message: "Failed to parse response data", details: { ...metadata, phase: "response", cause } },
         };
     }
-
-    return result;
 }
 
 export async function resolveResponse<T = unknown>(
@@ -682,9 +692,10 @@ export async function resolveResponse<T = unknown>(
     res: Response,
     cb?: (result: ZaloResponse<unknown>) => T,
     isEncrypted?: boolean,
+    parseJson?: ResponseParser,
 ) {
-    const result = await handleZaloResponse<T>(ctx, res, isEncrypted);
-    if (result.error) throw new ZaloApiError(result.error.message, result.error.code);
+    const result = await handleZaloResponse<T>(ctx, res, isEncrypted, parseJson);
+    if (result.error) throw new ZaloApiError(result.error.message, result.error.code, result.error.details);
     if (cb) return cb(result);
 
     return result.data as T;
@@ -703,6 +714,7 @@ export type FactoryUtils<T> = {
         res: Response,
         cb?: (result: ZaloResponse<unknown>) => T,
         isEncrypted?: boolean,
+        parseJson?: ResponseParser,
     ) => ReturnType<typeof resolveResponse<T>>;
 };
 
@@ -722,8 +734,12 @@ export function apiFactory<T>() {
                     return request(ctx, url, options, raw);
                 },
                 logger: logger(ctx),
-                resolve: (res: Response, cb?: (result: ZaloResponse<unknown>) => T, isEncrypted?: boolean) =>
-                    resolveResponse<T>(ctx, res, cb, isEncrypted),
+                resolve: (
+                    res: Response,
+                    cb?: (result: ZaloResponse<unknown>) => T,
+                    isEncrypted?: boolean,
+                    parseJson?: ResponseParser,
+                ) => resolveResponse<T>(ctx, res, cb, isEncrypted, parseJson),
             };
 
             return callback(api, ctx, utils) as ReturnType<K>;
