@@ -273,6 +273,18 @@ export function decodeAES(secretKey: string, data: string, t = 0): string | null
     }
 }
 
+export function secChHeaders(userAgent?: string): Record<string, string> {
+    const base: Record<string, string> = {
+        "accept-language": "vi-VN,vi;q=0.9,fr-FR;q=0.8,fr;q=0.7,en-US;q=0.6,en;q=0.5",
+    };
+    if (!userAgent || /chrome|chromium|crios|edg|opr/i.test(userAgent)) {
+        base["sec-ch-ua"] = '"Chromium";v="130", "Google Chrome";v="130", "Not?A_Brand";v="99"';
+        base["sec-ch-ua-mobile"] = "?0";
+        base["sec-ch-ua-platform"] = '"Windows"';
+    }
+    return base;
+}
+
 export async function getDefaultHeaders(ctx: ContextBase, origin: string = "https://chat.zalo.me") {
     if (!ctx.cookie) throw new ZaloApiError("Cookie is not available");
     if (!ctx.userAgent) throw new ZaloApiError("User agent is not available");
@@ -289,20 +301,53 @@ export async function getDefaultHeaders(ctx: ContextBase, origin: string = "http
     };
 }
 
-export async function request(ctx: ContextBase, url: string, options?: RequestInit, raw = false) {
+function mergeHeaders(base: Record<string, string>, extra?: HeadersInit): Record<string, string> {
+    const merged: Record<string, string> = { ...base };
+    if (!extra) return merged;
+
+    const lowerIndex = new Map<string, string>();
+    for (const key of Object.keys(merged)) lowerIndex.set(key.toLowerCase(), key);
+
+    const setHeader = (key: string, value: string) => {
+        const existing = lowerIndex.get(key.toLowerCase());
+        if (existing && existing !== key) delete merged[existing];
+        merged[key] = value;
+        lowerIndex.set(key.toLowerCase(), key);
+    };
+
+    if (extra instanceof Headers) {
+        extra.forEach((value, key) => setHeader(key, value));
+    } else if (Array.isArray(extra)) {
+        for (const [key, value] of extra) setHeader(key, value);
+    } else {
+        for (const [key, value] of Object.entries(extra)) {
+            if (value !== undefined) setHeader(key, String(value));
+        }
+    }
+    return merged;
+}
+
+const MAX_REDIRECTS = 5;
+
+export async function request(
+    ctx: ContextBase,
+    url: string,
+    options?: RequestInit,
+    raw = false,
+    redirectCount = 0,
+): Promise<Response> {
     if (!ctx.cookie) ctx.cookie = new toughCookie.CookieJar();
     const origin = new URL(url).origin;
 
-    const defaultHeaders = await getDefaultHeaders(ctx, origin);
+    const requestOptions: RequestInit = { ...(options ?? {}) };
     if (!raw) {
-        if (options) {
-            options.headers = Object.assign(defaultHeaders, options.headers || {});
-        } else options = { headers: defaultHeaders };
+        const defaultHeaders = await getDefaultHeaders(ctx, origin);
+        requestOptions.headers = mergeHeaders(defaultHeaders, options?.headers);
     }
 
     const _options = {
-        ...(options ?? {}),
-        ...(isBun ? { 
+        ...requestOptions,
+        ...(isBun ? {
             // eslint-disable-next-line @typescript-eslint/ban-ts-comment
             // @ts-ignore
             proxy: ctx.options.agent?.proxy?.href
@@ -342,13 +387,22 @@ export async function request(ctx: ContextBase, url: string, options?: RequestIn
     const redirectURL = response.headers.get("location");
 
     if (redirectURL) {
-        const redirectOptions = { ...options };
-        redirectOptions.method = "GET";
-        if (!raw) {
-            redirectOptions.headers = new Headers(redirectOptions.headers);
-            redirectOptions.headers.set("Referer", "https://id.zalo.me/");
+        if (redirectCount >= MAX_REDIRECTS) {
+            throw new ZaloApiError("Too many redirects", undefined, { phase: "http", status: response.status });
         }
-        return await request(ctx, redirectURL, redirectOptions);
+        const nextURL = new URL(redirectURL, url).toString();
+        const redirectOptions: RequestInit = { ...requestOptions, method: "GET" };
+        delete redirectOptions.body;
+        if (!raw) {
+            const headersWithoutCookie = { ...(requestOptions.headers as Record<string, string>) };
+            for (const key of Object.keys(headersWithoutCookie)) {
+                if (key.toLowerCase() === "cookie") delete headersWithoutCookie[key];
+            }
+            redirectOptions.headers = mergeHeaders(headersWithoutCookie, {
+                Referer: "https://id.zalo.me/",
+            });
+        }
+        return await request(ctx, nextURL, redirectOptions, raw, redirectCount + 1);
     }
 
     return response;
@@ -644,6 +698,12 @@ function responseEnvelope(value: unknown): ResponseEnvelope {
     return value as ResponseEnvelope;
 }
 
+function isTransportBodyError(cause: unknown): boolean {
+    if (!cause || typeof cause !== "object") return false;
+    const name = (cause as { name?: unknown }).name;
+    return name === "AbortError" || name === "TimeoutError" || cause instanceof TypeError;
+}
+
 export async function handleZaloResponse<T = unknown>(
     ctx: ContextSession,
     response: Response,
@@ -658,8 +718,22 @@ export async function handleZaloResponse<T = unknown>(
         };
     }
 
+    let bodyText: string;
     try {
-        let envelope = responseEnvelope(parseJson ? parseJson(await response.text()) : await response.json());
+        bodyText = await response.text();
+    } catch (cause) {
+        const message = cause instanceof Error && cause.message ? cause.message : "Failed to read response body";
+        return {
+            data: null,
+            error: {
+                message,
+                details: { ...metadata, phase: isTransportBodyError(cause) ? "transport" : "response", cause },
+            },
+        };
+    }
+
+    try {
+        let envelope = responseEnvelope((parseJson ?? JSON.parse)(bodyText));
         if (Number(envelope.error_code) === 0 && isEncrypted) {
             if (typeof envelope.data !== "string") throw new Error("Missing encrypted response");
             const decoded = decodeAES(ctx.secretKey!, envelope.data);

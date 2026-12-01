@@ -30,6 +30,8 @@ export type SendMessageOptions = {
     receiptMode?: "legacy" | "exact";
     /** Cancellation of a text-only send. After dispatch a timeout can leave delivery uncertain. */
     signal?: AbortSignal;
+    /** Caller-supplied positive safe decimal clientId for a text-only send. */
+    clientId?: string;
 };
 
 export class ZaloPartialSendError extends ZaloApiError {
@@ -262,6 +264,13 @@ export const sendMessageFactory = apiFactory()((api, ctx, utils) => {
         return fileSize > sharefile.max_size_share_file_v3 * 1024 * 1024;
     }
 
+    let lastClientId = 0;
+
+    function nextClientId() {
+        lastClientId = Math.max(Date.now(), lastClientId + 1);
+        return lastClientId;
+    }
+
     function getGroupLayoutId() {
         return Date.now();
     }
@@ -367,6 +376,7 @@ export const sendMessageFactory = apiFactory()((api, ctx, utils) => {
         { msg, styles, urgency, mentions, quote, ttl }: MessageContent,
         threadId: string,
         type: ThreadType,
+        clientId?: number,
     ) {
         if (!msg || msg.length == 0) throw new ZaloApiError("Missing message content");
         const isGroupMessage = type == ThreadType.Group;
@@ -385,12 +395,13 @@ export const sendMessageFactory = apiFactory()((api, ctx, utils) => {
         }
 
         const isMentionsValid = mentionsFinal.length > 0 && isGroupMessage;
+        const resolvedClientId = clientId ?? nextClientId();
         const params = quote
             ? {
                   toid: isGroupMessage ? undefined : threadId,
                   grid: isGroupMessage ? threadId : undefined,
                   message: msg,
-                  clientId: Date.now(),
+                  clientId: resolvedClientId,
                   mentionInfo: isMentionsValid ? JSON.stringify(mentionsFinal) : undefined,
                   qmsgOwner: quote.uidFrom,
                   qmsgId: quote.msgId,
@@ -406,7 +417,7 @@ export const sendMessageFactory = apiFactory()((api, ctx, utils) => {
               }
             : {
                   message: msg,
-                  clientId: Date.now(),
+                  clientId: resolvedClientId,
                   mentionInfo: isMentionsValid ? JSON.stringify(mentionsFinal) : undefined,
                   imei: isGroupMessage ? undefined : ctx.imei,
                   ttl: ttl ?? 0,
@@ -699,9 +710,23 @@ export const sendMessageFactory = apiFactory()((api, ctx, utils) => {
             throw new ZaloApiError("AbortSignal is supported for text-only sendMessage calls");
         }
 
+        if (options.clientId !== undefined) {
+            if (attachments?.length) {
+                throw new ZaloApiError("clientId is supported for text-only sendMessage calls");
+            }
+            if (
+                typeof options.clientId !== "string" ||
+                !/^[1-9]\d*$/.test(options.clientId) ||
+                !Number.isSafeInteger(Number(options.clientId))
+            ) {
+                throw new ZaloApiError("Invalid clientId");
+            }
+        }
+
+        const customClientId = options.clientId !== undefined ? Number(options.clientId) : undefined;
         const responses: SendMessageResponse<number | string> = { message: null, attachment: [] };
         if (!attachments?.length) {
-            responses.message = await send(await handleMessage(message, threadId, type), options);
+            responses.message = await send(await handleMessage(message, threadId, type, customClientId), options);
             return responses;
         }
 

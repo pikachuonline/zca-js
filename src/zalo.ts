@@ -46,15 +46,13 @@ export class Zalo {
     private parseCookies(cookie: Credentials["cookie"]): toughCookie.CookieJar {
         const cookieArr = Array.isArray(cookie) ? cookie : cookie.cookies;
 
-        cookieArr.forEach((e, i) => {
-            if (typeof e.domain == "string" && e.domain.startsWith(".")) cookieArr[i].domain = e.domain.slice(1);
-        });
-
         const jar = new toughCookie.CookieJar();
         for (const each of cookieArr) {
             try {
+                const domainVal = typeof each.domain === "string" && each.domain.startsWith(".") ? each.domain.slice(1) : each.domain;
                 const cookieObj = toughCookie.Cookie.fromJSON({
                     ...each,
+                    domain: domainVal,
                     key: (each as toughCookie.SerializedCookie).key || each.name,
                 });
                 if (cookieObj) {
@@ -147,7 +145,7 @@ export class Zalo {
     ) {
         if (!options) options = {};
         if (!options.userAgent)
-            options.userAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:133.0) Gecko/20100101 Firefox/133.0";
+            options.userAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36";
         if (!options.language) options.language = "vi";
 
         const ctx = createContext(this.options.apiType, this.options.apiVersion);

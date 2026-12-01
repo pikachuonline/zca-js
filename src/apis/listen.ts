@@ -203,9 +203,14 @@ export class Listener extends EventEmitter<ListenerEvents> {
         logger(this.ctx).verbose(`Rotating endpoint to ${this.wsURL}`);
     }
 
-    public start({ retryOnClose = false }: { retryOnClose?: boolean } = {}) {
+    public start({ retryOnClose = false, staleTimeoutMs }: { retryOnClose?: boolean; staleTimeoutMs?: number } = {}) {
         if (this.ws) throw new ZaloApiError("Already started");
         this.cancelReconnect();
+
+        this.wsURL = makeURL(this.ctx, this.urls[this.rotateCount], {
+            t: Date.now(),
+        });
+        this.cookie = this.ctx.cookie!.getCookieStringSync("https://chat.zalo.me");
 
         const ws = new WebSocket(this.wsURL, {
             headers: {
@@ -215,7 +220,7 @@ export class Listener extends EventEmitter<ListenerEvents> {
                 connection: "Upgrade",
                 host: new URL(this.wsURL).host,
                 origin: "https://chat.zalo.me",
-                prgama: "no-cache",
+                pragma: "no-cache",
                 "sec-websocket-extensions": "permessage-deflate; client_max_window_bits",
                 "sec-websocket-version": "13",
                 upgrade: "websocket",
@@ -227,11 +232,17 @@ export class Listener extends EventEmitter<ListenerEvents> {
         const generation = ++this.connectionGeneration;
         const isCurrentSocket = () => this.ws === ws;
         let terminalClose: CloseReason | undefined;
+        let lastInboundAt = Date.now();
         this.ws = ws;
         this.stopRequested = false;
 
+        ws.on("pong", () => {
+            if (isCurrentSocket()) lastInboundAt = Date.now();
+        });
+
         ws.onopen = () => {
             if (!isCurrentSocket()) return;
+            lastInboundAt = Date.now();
             this.onConnectedCallback();
             if (isCurrentSocket()) this.emit("connected");
         };
@@ -250,7 +261,7 @@ export class Listener extends EventEmitter<ListenerEvents> {
                 if (this.shouldRotate(code)) this.rotateEndpoint();
                 this.reconnectTimer = setTimeout(() => {
                     this.reconnectTimer = undefined;
-                    this.start({ retryOnClose: true });
+                    this.start({ retryOnClose: true, staleTimeoutMs });
                 }, retry);
             } else {
                 const finalCode = this.stopRequested && !terminalCloseReasons.has(code) ? CloseReason.ManualClosure : code;
@@ -266,7 +277,9 @@ export class Listener extends EventEmitter<ListenerEvents> {
 
         ws.onmessage = async (event) => {
             const { data } = event;
-            if (!isCurrentSocket() || !(data instanceof Buffer)) return;
+            if (!isCurrentSocket()) return;
+            lastInboundAt = Date.now();
+            if (!(data instanceof Buffer)) return;
 
             try {
                 const [version, cmd, subCmd] = getHeader(data.subarray(0, 4));
@@ -289,8 +302,21 @@ export class Listener extends EventEmitter<ListenerEvents> {
 
                     if (this.pingInterval) clearInterval(this.pingInterval);
 
+                    const pingMs = this.ctx.settings.features.socket.ping_interval;
+                    const staleMs = staleTimeoutMs ?? Math.max(pingMs * 3, 90_000);
                     this.pingInterval = setInterval(() => {
                         if (!isCurrentSocket() || ws.readyState !== WebSocket.OPEN) return;
+                        if (Date.now() - lastInboundAt > staleMs) {
+                            logger(this.ctx).warn("WebSocket heartbeat timed out, terminating stale connection");
+                            if (typeof ws.terminate === "function") ws.terminate();
+                            else ws.close(CloseReason.AbnormalClosure);
+                            return;
+                        }
+                        try {
+                            if (typeof ws.ping === "function") ws.ping();
+                        } catch {
+                            // ignore control ping errors; ws.sendWs below or onclose will handle dead sockets
+                        }
                         this.sendWs(
                             {
                                 version: 1,
@@ -300,8 +326,11 @@ export class Listener extends EventEmitter<ListenerEvents> {
                             },
                             false,
                         );
-                    }, this.ctx.settings.features.socket.ping_interval);
+                    }, pingMs);
 
+                    if (firstKey) {
+                        for (const retryKey in this.retryCount) this.retryCount[retryKey].count = 0;
+                    }
                     this.emit("cipher_key", parsed.key);
                     if (firstKey && isCurrentSocket()) this.emit("ready");
                 }

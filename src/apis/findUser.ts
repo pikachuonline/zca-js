@@ -33,11 +33,8 @@ export const findUserFactory = apiFactory<FindUserResponse>()((api, ctx, utils) 
         const encryptedParams = utils.encodeAES(JSON.stringify(params));
         if (!encryptedParams) throw new ZaloApiError("Failed to encrypt message");
 
-        const finalServiceUrl = new URL(serviceURL);
-        finalServiceUrl.searchParams.append("params", encryptedParams);
-
         const response = await utils.request(
-            utils.makeURL(finalServiceUrl.toString(), {
+            utils.makeURL(serviceURL, {
                 params: encryptedParams,
             }),
         );

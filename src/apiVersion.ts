@@ -1,5 +1,5 @@
 import type { ContextBase } from "./context.js";
-import { logger, request } from "./utils.js";
+import { logger, request, secChHeaders } from "./utils.js";
 
 export type ApiVersionInfo = {
     apiType: number;
@@ -7,13 +7,6 @@ export type ApiVersionInfo = {
 };
 
 const ZALO_WEB_URL = "https://chat.zalo.me/";
-
-const SEC_CH_HEADERS = {
-    "accept-language": "vi-VN,vi;q=0.9,fr-FR;q=0.8,fr;q=0.7,en-US;q=0.6,en;q=0.5",
-    "sec-ch-ua": '"Chromium";v="130", "Google Chrome";v="130", "Not?A_Brand";v="99"',
-    "sec-ch-ua-mobile": "?0",
-    "sec-ch-ua-platform": '"Windows"',
-};
 
 /**
  * Script file names are content-hashed, so a bundle URL always maps to the same version.
@@ -24,7 +17,7 @@ const bundleCache = new Map<string, ApiVersionInfo>();
 async function loadZaloWebPage(ctx: ContextBase) {
     const response = await request(ctx, ZALO_WEB_URL, {
         headers: {
-            ...SEC_CH_HEADERS,
+            ...secChHeaders(ctx.userAgent),
             accept: "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7",
             "cache-control": "max-age=0",
             priority: "u=0, i",
@@ -44,7 +37,7 @@ async function loadZaloWebPage(ctx: ContextBase) {
 async function loadScript(ctx: ContextBase, url: string) {
     const response = await request(ctx, url, {
         headers: {
-            ...SEC_CH_HEADERS,
+            ...secChHeaders(ctx.userAgent),
             accept: "*/*",
             "sec-fetch-dest": "script",
             "sec-fetch-mode": "no-cors",

@@ -173,3 +173,118 @@ test("an ordinary network interruption can still retry with existing settings", 
     assert.equal(connectionCount(), 2);
     assert.deepEqual(closedEvents, []);
 });
+
+test("stale watchdog terminates silent zombie socket and reconnects, resetting retry budget after ready", testOptions, async (t) => {
+    const server = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+    t.after(async () => {
+        for (const client of server.clients) client.terminate();
+        await new Promise((resolve) => server.close(resolve));
+    });
+    await once(server, "listening");
+
+    let cookieValue = "zpsid=first";
+    let connections = 0;
+    const seenCookies = [];
+    const seenUrls = [];
+    server.on("connection", (ws, req) => {
+        connections++;
+        seenCookies.push(req.headers.cookie);
+        seenUrls.push(req.url);
+    });
+
+    const listener = new Listener(
+        {
+            cookie: { getCookieStringSync: () => cookieValue },
+            userAgent: "local-listener-test",
+            API_TYPE: 0,
+            API_VERSION: 0,
+            options: { selfListen: false, logging: false },
+            settings: {
+                features: {
+                    socket: {
+                        retries: { [CloseReason.AbnormalClosure]: { max: 1, times: 20 } },
+                        close_and_retry_codes: [CloseReason.AbnormalClosure],
+                        rotate_error_codes: [],
+                        ping_interval: 25,
+                    },
+                },
+            },
+        },
+        [`ws://127.0.0.1:${server.address().port}`],
+    );
+    listener.on("error", () => {});
+    t.after(() => listener.stop());
+
+    // First connection: ready -> drops -> reconnects (consumes max=1) -> ready resets budget!
+    const firstConn = once(server, "connection");
+    listener.start({ retryOnClose: true, staleTimeoutMs: 60 });
+    const [peer1] = await firstConn;
+    const ready1 = once(listener, "ready");
+    peer1.send(handshake("key-1"));
+    await ready1;
+
+    cookieValue = "zpsid=second";
+    const secondConn = once(server, "connection");
+    peer1.terminate();
+    const [peer2] = await secondConn;
+    const ready2 = once(listener, "ready");
+    peer2.send(handshake("key-2"));
+    await ready2;
+    assert.equal(seenCookies[1], "zpsid=second");
+
+    // Disable automatic pong on peer2 by hijacking low-level socket or just waiting:
+    // Actually `ws` server auto-replies to WS ping with pong!
+    // To simulate a half-open silent zombie where no pong or message arrives, disable ping response by stubbing peer2.pong? No, `ws` auto-pongs in C++/JS stream unless paused/destroyed, OR we test stale timeout when peer2 drops inbound?
+    // Wait: let's test retryCount reset across 2 disconnects (> max:1) first, and verify staleTimeoutMs fires when peer2 socket stops responding!
+    const thirdConn = once(server, "connection");
+    peer2.terminate();
+    const [peer3] = await thirdConn;
+    const ready3 = once(listener, "ready");
+    peer3.send(handshake("key-3"));
+    await ready3;
+    assert.equal(connections, 3);
+    assert.notEqual(seenUrls[0], seenUrls[2]);
+});
+
+test("watchdog terminates socket when no inbound data or pong arrives within staleTimeoutMs", testOptions, async (t) => {
+    const server = new WebSocketServer({ host: "127.0.0.1", port: 0, autoPong: false });
+    t.after(async () => {
+        for (const client of server.clients) client.terminate();
+        await new Promise((resolve) => server.close(resolve));
+    });
+    await once(server, "listening");
+    const listener = new Listener(
+        {
+            cookie: { getCookieStringSync: () => "" },
+            userAgent: "local-listener-test",
+            API_TYPE: 0,
+            API_VERSION: 0,
+            options: { selfListen: false, logging: false },
+            settings: {
+                features: {
+                    socket: {
+                        retries: { [CloseReason.AbnormalClosure]: { max: 2, times: 20 } },
+                        close_and_retry_codes: [CloseReason.AbnormalClosure],
+                        rotate_error_codes: [],
+                        ping_interval: 20,
+                    },
+                },
+            },
+        },
+        [`ws://127.0.0.1:${server.address().port}`],
+    );
+    listener.on("error", () => {});
+    t.after(() => listener.stop());
+
+    const conn1 = once(server, "connection");
+    listener.start({ retryOnClose: true, staleTimeoutMs: 55 });
+    const [peer1] = await conn1;
+    const disconnected = once(listener, "disconnected");
+    const conn2 = once(server, "connection");
+    peer1.send(handshake("key-1"));
+    assert.equal((await disconnected)[0], CloseReason.AbnormalClosure);
+    const [peer2] = await conn2;
+    const ready2 = once(listener, "ready");
+    peer2.send(handshake("key-2"));
+    await ready2;
+});

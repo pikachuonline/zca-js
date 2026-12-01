@@ -3,7 +3,7 @@ import { CookieJar, type SerializedCookie, type SerializedCookieJar } from "toug
 import { writeFile } from "node:fs/promises";
 import type { ContextBase } from "../context.js";
 import { ZaloApiError } from "../Errors/ZaloApiError.js";
-import { logger, request } from "../utils.js";
+import { logger, request, secChHeaders } from "../utils.js";
 import { ZaloApiLoginQRAborted } from "../Errors/ZaloApiLoginQRAborted.js";
 import { ZaloApiLoginQRDeclined } from "../Errors/ZaloApiLoginQRDeclined.js";
 
@@ -78,12 +78,9 @@ async function loadLoginPage(ctx: ContextBase) {
     const response = await request(ctx, "https://id.zalo.me/account?continue=https%3A%2F%2Fchat.zalo.me%2F", {
         headers: {
             accept: "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7",
-            "accept-language": "vi-VN,vi;q=0.9,fr-FR;q=0.8,fr;q=0.7,en-US;q=0.6,en;q=0.5",
+            ...secChHeaders(ctx.userAgent),
             "cache-control": "max-age=0",
             priority: "u=0, i",
-            "sec-ch-ua": '"Chromium";v="130", "Google Chrome";v="130", "Not?A_Brand";v="99"',
-            "sec-ch-ua-mobile": "?0",
-            "sec-ch-ua-platform": '"Windows"',
             "sec-fetch-dest": "document",
             "sec-fetch-mode": "navigate",
             "sec-fetch-site": "same-site",
@@ -111,12 +108,9 @@ async function getLoginInfo(ctx: ContextBase, version: string) {
     return await request(ctx, "https://id.zalo.me/account/logininfo", {
         headers: {
             accept: "*/*",
-            "accept-language": "vi-VN,vi;q=0.9,fr-FR;q=0.8,fr;q=0.7,en-US;q=0.6,en;q=0.5",
+            ...secChHeaders(ctx.userAgent),
             "content-type": "application/x-www-form-urlencoded",
             priority: "u=1, i",
-            "sec-ch-ua": '"Chromium";v="130", "Google Chrome";v="130", "Not?A_Brand";v="99"',
-            "sec-ch-ua-mobile": "?0",
-            "sec-ch-ua-platform": '"Windows"',
             "sec-fetch-dest": "empty",
             "sec-fetch-mode": "cors",
             "sec-fetch-site": "same-origin",
@@ -139,12 +133,9 @@ async function verifyClient(ctx: ContextBase, version: string) {
     return await request(ctx, "https://id.zalo.me/account/verify-client", {
         headers: {
             accept: "*/*",
-            "accept-language": "vi-VN,vi;q=0.9,fr-FR;q=0.8,fr;q=0.7,en-US;q=0.6,en;q=0.5",
+            ...secChHeaders(ctx.userAgent),
             "content-type": "application/x-www-form-urlencoded",
             priority: "u=1, i",
-            "sec-ch-ua": '"Chromium";v="130", "Google Chrome";v="130", "Not?A_Brand";v="99"',
-            "sec-ch-ua-mobile": "?0",
-            "sec-ch-ua-platform": '"Windows"',
             "sec-fetch-dest": "empty",
             "sec-fetch-mode": "cors",
             "sec-fetch-site": "same-origin",
@@ -181,12 +172,9 @@ async function generate(
     return await request(ctx, "https://id.zalo.me/account/authen/qr/generate", {
         headers: {
             accept: "*/*",
-            "accept-language": "vi-VN,vi;q=0.9,fr-FR;q=0.8,fr;q=0.7,en-US;q=0.6,en;q=0.5",
+            ...secChHeaders(ctx.userAgent),
             "content-type": "application/x-www-form-urlencoded",
             priority: "u=1, i",
-            "sec-ch-ua": '"Chromium";v="130", "Google Chrome";v="130", "Not?A_Brand";v="99"',
-            "sec-ch-ua-mobile": "?0",
-            "sec-ch-ua-platform": '"Windows"',
             "sec-fetch-dest": "empty",
             "sec-fetch-mode": "cors",
             "sec-fetch-site": "same-origin",
@@ -228,12 +216,9 @@ async function waitingScan(
     return await request(ctx, "https://id.zalo.me/account/authen/qr/waiting-scan", {
         headers: {
             accept: "*/*",
-            "accept-language": "vi-VN,vi;q=0.9,fr-FR;q=0.8,fr;q=0.7,en-US;q=0.6,en;q=0.5",
+            ...secChHeaders(ctx.userAgent),
             "content-type": "application/x-www-form-urlencoded",
             priority: "u=1, i",
-            "sec-ch-ua": '"Chromium";v="130", "Google Chrome";v="130", "Not?A_Brand";v="99"',
-            "sec-ch-ua-mobile": "?0",
-            "sec-ch-ua-platform": '"Windows"',
             "sec-fetch-dest": "empty",
             "sec-fetch-mode": "cors",
             "sec-fetch-site": "same-origin",
@@ -253,7 +238,9 @@ async function waitingScan(
             return data;
         })
         .catch((e) => {
-            if (!signal.aborted) logger(ctx).error(e);
+            if (signal.aborted) return undefined;
+            logger(ctx).error(e);
+            throw e;
         });
 }
 
@@ -282,12 +269,9 @@ async function waitingConfirm(
     return await request(ctx, "https://id.zalo.me/account/authen/qr/waiting-confirm", {
         headers: {
             accept: "*/*",
-            "accept-language": "vi-VN,vi;q=0.9,fr-FR;q=0.8,fr;q=0.7,en-US;q=0.6,en;q=0.5",
+            ...secChHeaders(ctx.userAgent),
             "content-type": "application/x-www-form-urlencoded",
             priority: "u=1, i",
-            "sec-ch-ua": '"Chromium";v="130", "Google Chrome";v="130", "Not?A_Brand";v="99"',
-            "sec-ch-ua-mobile": "?0",
-            "sec-ch-ua-platform": '"Windows"',
             "sec-fetch-dest": "empty",
             "sec-fetch-mode": "cors",
             "sec-fetch-site": "same-origin",
@@ -307,7 +291,9 @@ async function waitingConfirm(
             return data;
         })
         .catch((e) => {
-            if (!signal.aborted) logger(ctx).error(e);
+            if (signal.aborted) return undefined;
+            logger(ctx).error(e);
+            throw e;
         });
 }
 
@@ -318,11 +304,8 @@ async function checkSession(ctx: ContextBase) {
         {
             headers: {
                 accept: "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7",
-                "accept-language": "vi-VN,vi;q=0.9,fr-FR;q=0.8,fr;q=0.7,en-US;q=0.6,en;q=0.5",
+                ...secChHeaders(ctx.userAgent),
                 priority: "u=0, i",
-                "sec-ch-ua": '"Chromium";v="130", "Google Chrome";v="130", "Not?A_Brand";v="99"',
-                "sec-ch-ua-mobile": "?0",
-                "sec-ch-ua-platform": '"Windows"',
                 "sec-fetch-dest": "document",
                 "sec-fetch-mode": "navigate",
                 "sec-fetch-site": "same-origin",
@@ -354,11 +337,8 @@ async function getUserInfo(ctx: ContextBase): Promise<
     return await request(ctx, "https://jr.chat.zalo.me/jr/userinfo", {
         headers: {
             accept: "*/*",
-            "accept-language": "vi-VN,vi;q=0.9,fr-FR;q=0.8,fr;q=0.7,en-US;q=0.6,en;q=0.5",
+            ...secChHeaders(ctx.userAgent),
             priority: "u=1, i",
-            "sec-ch-ua": '"Chromium";v="130", "Google Chrome";v="130", "Not?A_Brand";v="99"',
-            "sec-ch-ua-mobile": "?0",
-            "sec-ch-ua-platform": '"Windows"',
             "sec-fetch-dest": "empty",
             "sec-fetch-mode": "cors",
             "sec-fetch-site": "same-site",
@@ -488,16 +468,27 @@ export async function loginQR(
 
             if (confirmResult.error_code == -13) {
                 if (callback) {
+                    let declinedHandled = false;
                     callback({
                         type: LoginQRCallbackEventType.QRCodeDeclined,
                         data: {
                             code: qrData.code,
                         },
                         actions: {
-                            retry,
-                            abort,
+                            retry: () => {
+                                declinedHandled = true;
+                                return retry();
+                            },
+                            abort: () => {
+                                declinedHandled = true;
+                                return abort();
+                            },
                         },
                     });
+                    if (!declinedHandled) {
+                        cleanUp();
+                        reject(new ZaloApiLoginQRDeclined());
+                    }
                 } else {
                     logger(ctx).error("QRCode login declined");
                     throw new ZaloApiLoginQRDeclined();

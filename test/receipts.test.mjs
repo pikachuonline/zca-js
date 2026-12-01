@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createContext } from '../dist/context.js';
-import { encodeAES } from '../dist/utils.js';
+import { decodeAES, encodeAES } from '../dist/utils.js';
 import { sendMessageFactory, ZaloPartialSendError } from '../dist/apis/sendMessage.js';
 
 const key = Buffer.alloc(16, 7).toString('base64');
@@ -97,4 +97,23 @@ test('pre-abort and unsupported attachment cancellation dispatch nothing; in-fli
     assert.equal(calls.length, 0);
     await assert.rejects(send('two', 'fixture', undefined, { signal: controller.signal }));
     assert.equal(calls.length, 1);
+});
+
+test('generates monotonic clientIds and accepts valid custom clientId for text-only sends', async () => {
+    const { calls, send } = fixture(() => envelope('{"msgId":101}'));
+    await send('a', 'fixture', undefined, { receiptMode: 'exact' });
+    await send('b', 'fixture', undefined, { receiptMode: 'exact' });
+    await send('c', 'fixture', undefined, { receiptMode: 'exact', clientId: '999000111' });
+
+    const clientIds = calls.map((opts) => {
+        const encrypted = opts.body.get('params');
+        return JSON.parse(decodeAES(key, encrypted)).clientId;
+    });
+    assert.ok(clientIds[1] > clientIds[0], `expected strictly increasing clientIds: ${clientIds[0]} < ${clientIds[1]}`);
+    assert.equal(clientIds[2], 999000111);
+
+    await assert.rejects(send('d', 'fixture', undefined, { clientId: 'abc' }), /Invalid clientId/);
+    await assert.rejects(send('d', 'fixture', undefined, { clientId: '0' }), /Invalid clientId/);
+    await assert.rejects(send({ msg: 'cap', attachments: ['x.jpg'] }, 'fixture', undefined, { clientId: '123' }), /text-only/);
+    assert.equal(calls.length, 3);
 });
