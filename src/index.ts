@@ -1,6 +1,12 @@
 export * from "./Errors/index.js";
 export * from "./models/index.js";
 export * from "./zalo.js";
+export { buildClientProfile } from "./session/clientProfile.js";
+export type { ClientProfile, FetchMode, FetchSite } from "./session/clientProfile.js";
+export { parseRetryAfter, SessionScheduler } from "./session/scheduler.js";
+export type { RequestPriority, SessionSchedulerOptions } from "./session/scheduler.js";
+export { createSessionLifecycle, SessionLifecycle } from "./session/lifecycle.js";
+export type { SessionLifecycleOptions, SessionPresenceState } from "./session/lifecycle.js";
 
 export type { ContextSession, ContextBase, AppContextExtended, AppContextBase, Options, ZPWServiceMap, ImageMetadataGetter, ImageMetadataGetterResponse } from "./context.js";
 

@@ -110,6 +110,7 @@ export const sendSeenEventFactory = apiFactory<SendSeenEventResponse>()((api, ct
             body: new URLSearchParams({
                 params: encryptedParams,
             }),
+            priority: "high",
         });
 
         return utils.resolve(response);

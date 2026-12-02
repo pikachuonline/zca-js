@@ -282,6 +282,7 @@ export const sendMessageFactory = apiFactory()((api, ctx, utils) => {
             body: data.body,
             headers: data.headers,
             signal: options.signal,
+            priority: "high",
         });
         const receipt = await resolveResponse(ctx, response, undefined, true, parseReceiptEnvelope);
         return readReceipt(receipt, options.receiptMode);

@@ -14,6 +14,7 @@ import { GroupEventType } from "./models/GroupEvent.js";
 import type { API } from "./zalo.js";
 import type { AttachmentSource } from "./models/Attachment.js";
 import { buildClientProfile } from "./session/clientProfile.js";
+import type { RequestPriority } from "./session/scheduler.js";
 
 export const isBun = typeof Bun !== "undefined";
 
@@ -328,18 +329,24 @@ function mergeHeaders(base: Record<string, string>, extra?: HeadersInit): Record
 }
 
 const MAX_REDIRECTS = 5;
+const FAILOVER_HTTP_STATUSES = new Set([502, 503, 504]);
 
-export async function request(
+export type ZaloRequestInit = Omit<RequestInit, "priority"> & {
+    priority?: RequestPriority;
+};
+
+async function performRequest(
     ctx: ContextBase,
     url: string,
-    options?: RequestInit,
+    options?: ZaloRequestInit,
     raw = false,
     redirectCount = 0,
 ): Promise<Response> {
     if (!ctx.cookie) ctx.cookie = new toughCookie.CookieJar();
     const origin = new URL(url).origin;
 
-    const requestOptions: RequestInit = { ...(options ?? {}) };
+    const { priority: _priority, ...restOptions } = options ?? {};
+    const requestOptions: Omit<RequestInit, "priority"> = { ...restOptions };
     if (!raw) {
         const defaultHeaders = await getDefaultHeaders(ctx, origin);
         requestOptions.headers = mergeHeaders(defaultHeaders, options?.headers);
@@ -391,7 +398,7 @@ export async function request(
             throw new ZaloApiError("Too many redirects", undefined, { phase: "http", status: response.status });
         }
         const nextURL = new URL(redirectURL, url).toString();
-        const redirectOptions: RequestInit = { ...requestOptions, method: "GET" };
+        const redirectOptions: ZaloRequestInit = { ...requestOptions, method: "GET" };
         delete redirectOptions.body;
         if (!raw) {
             const headersWithoutCookie = { ...(requestOptions.headers as Record<string, string>) };
@@ -402,10 +409,80 @@ export async function request(
                 Referer: "https://id.zalo.me/",
             });
         }
-        return await request(ctx, nextURL, redirectOptions, raw, redirectCount + 1);
+        return await performRequest(ctx, nextURL, redirectOptions, raw, redirectCount + 1);
     }
 
     return response;
+}
+
+export async function request(
+    ctx: ContextBase,
+    url: string,
+    options?: ZaloRequestInit,
+    raw = false,
+    redirectCount = 0,
+): Promise<Response> {
+    const scheduler = ctx.options.scheduler;
+    if (!scheduler || redirectCount > 0) {
+        return performRequest(ctx, url, options, raw, redirectCount);
+    }
+
+    return scheduler.schedule(
+        async () => {
+            try {
+                const response = await performRequest(ctx, url, options, raw, 0);
+                if (response.status === 429) {
+                    scheduler.onRateLimited(response.headers.get("retry-after") ?? undefined);
+                } else if (response.status >= 500) {
+                    scheduler.onTransientFailure();
+                } else if (response.ok) {
+                    scheduler.onSuccess();
+                }
+                return response;
+            } catch (err) {
+                if (err instanceof ZaloApiError && err.phase === "http" && err.status === 429) {
+                    scheduler.onRateLimited(err.retryAfter);
+                } else {
+                    scheduler.onTransientFailure();
+                }
+                throw err;
+            }
+        },
+        { priority: options?.priority ?? "normal", signal: options?.signal ?? undefined },
+    );
+}
+
+/**
+ * Execute an idempotent read-only request across up to 3 distinct service endpoints,
+ * failing over only on transport errors (when not aborted) or HTTP 502/503/504.
+ */
+export async function requestWithFailover(
+    ctx: ContextBase,
+    baseUrls: string[],
+    buildUrl: (baseUrl: string) => string,
+    options?: ZaloRequestInit,
+    raw = false,
+): Promise<Response> {
+    const uniqueBases = [...new Set(baseUrls.filter((u) => typeof u === "string" && u.length > 0))].slice(0, 3);
+    if (uniqueBases.length === 0) throw new ZaloApiError("Missing service endpoint");
+
+    for (let i = 0; i < uniqueBases.length; i++) {
+        const hasMore = i < uniqueBases.length - 1;
+        const targetUrl = buildUrl(uniqueBases[i]);
+        try {
+            const response = await request(ctx, targetUrl, options, raw);
+            if (!hasMore || !FAILOVER_HTTP_STATUSES.has(response.status)) {
+                return response;
+            }
+            await response.body?.cancel?.().catch(() => {});
+        } catch (err) {
+            const abortedByCaller = Boolean(options?.signal?.aborted);
+            const canFailover = hasMore && !abortedByCaller && err instanceof ZaloApiError && err.phase === "transport";
+            if (!canFailover) throw err;
+        }
+    }
+
+    throw new ZaloApiError("All service endpoints failed", undefined, { phase: "transport" });
 }
 
 export async function getImageMetaData(ctx: ContextBase, filePath: string) {
@@ -799,7 +876,13 @@ export type FactoryUtils<T> = {
         apiVersion?: boolean,
     ) => ReturnType<typeof makeURL>;
     encodeAES: (data: cryptojs.lib.WordArray | string, t?: number) => ReturnType<typeof encodeAES>;
-    request: (url: string, options?: RequestInit, raw?: boolean) => ReturnType<typeof request>;
+    request: (url: string, options?: ZaloRequestInit, raw?: boolean) => ReturnType<typeof request>;
+    requestWithFailover: (
+        baseUrls: string[],
+        buildUrl: (baseUrl: string) => string,
+        options?: ZaloRequestInit,
+        raw?: boolean,
+    ) => ReturnType<typeof requestWithFailover>;
     logger: ReturnType<typeof logger>;
     resolve: (
         res: Response,
@@ -821,8 +904,16 @@ export function apiFactory<T>() {
                 encodeAES(data: cryptojs.lib.WordArray | string, t?: number) {
                     return encodeAES(ctx.secretKey, data, t);
                 },
-                request(url: string, options?: RequestInit, raw?: boolean) {
+                request(url: string, options?: ZaloRequestInit, raw?: boolean) {
                     return request(ctx, url, options, raw);
+                },
+                requestWithFailover(
+                    baseUrls: string[],
+                    buildUrl: (baseUrl: string) => string,
+                    options?: ZaloRequestInit,
+                    raw?: boolean,
+                ) {
+                    return requestWithFailover(ctx, baseUrls, buildUrl, options, raw);
                 },
                 logger: logger(ctx),
                 resolve: (

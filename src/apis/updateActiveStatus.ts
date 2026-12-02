@@ -28,6 +28,7 @@ export const updateActiveStatusFactory = apiFactory<UpdateActiveStatusResponse>(
         const targetURL = active ? pingURL : deactiveURL;
         const response = await utils.request(utils.makeURL(targetURL, { params: encryptedParams }), {
             method: "GET",
+            priority: "low",
         });
 
         return utils.resolve(response);

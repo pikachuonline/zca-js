@@ -42,6 +42,7 @@ export const sendTypingEventFactory = apiFactory<SendTypingEventResponse>()((api
             body: new URLSearchParams({
                 params: encryptedParams,
             }),
+            priority: "high",
         });
 
         return utils.resolve(response);

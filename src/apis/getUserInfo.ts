@@ -12,8 +12,6 @@ export type UserInfoResponse = {
 };
 
 export const getUserInfoFactory = apiFactory<UserInfoResponse>()((api, ctx, utils) => {
-    const serviceURL = utils.makeURL(`${api.zpwServiceMap.profile[0]}/api/social/friend/getprofiles/v2`);
-
     /**
      * Get user info using user id
      *
@@ -46,12 +44,17 @@ export const getUserInfoFactory = apiFactory<UserInfoResponse>()((api, ctx, util
         const encryptedParams = utils.encodeAES(JSON.stringify(params));
         if (!encryptedParams) throw new ZaloApiError("Failed to encrypt params");
 
-        const response = await utils.request(serviceURL, {
-            method: "POST",
-            body: new URLSearchParams({
-                params: encryptedParams,
-            }),
-        });
+        const response = await utils.requestWithFailover(
+            api.zpwServiceMap.profile,
+            (base) => utils.makeURL(`${base}/api/social/friend/getprofiles/v2`),
+            {
+                method: "POST",
+                body: new URLSearchParams({
+                    params: encryptedParams,
+                }),
+                priority: "normal",
+            },
+        );
 
         return utils.resolve(response);
     };

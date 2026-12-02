@@ -6,8 +6,6 @@ import { AvatarSize, type UserBasic } from "../models/index.js";
 export type FindUserResponse = UserBasic;
 
 export const findUserFactory = apiFactory<FindUserResponse>()((api, ctx, utils) => {
-    const serviceURL = utils.makeURL(`${api.zpwServiceMap.friend[0]}/api/friend/profile/get`);
-
     /**
      * Find user by phone number
      *
@@ -33,10 +31,10 @@ export const findUserFactory = apiFactory<FindUserResponse>()((api, ctx, utils) 
         const encryptedParams = utils.encodeAES(JSON.stringify(params));
         if (!encryptedParams) throw new ZaloApiError("Failed to encrypt message");
 
-        const response = await utils.request(
-            utils.makeURL(serviceURL, {
-                params: encryptedParams,
-            }),
+        const response = await utils.requestWithFailover(
+            api.zpwServiceMap.friend,
+            (base) => utils.makeURL(`${base}/api/friend/profile/get`, { params: encryptedParams }),
+            { priority: "normal" },
         );
 
         return utils.resolve(response);

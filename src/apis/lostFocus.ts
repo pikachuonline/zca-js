@@ -24,6 +24,7 @@ export const lostFocusFactory = apiFactory<LostFocusResponse>()((api, _ctx, util
             body: new URLSearchParams({
                 params: encryptedParams,
             }),
+            priority: "low",
         });
 
         return utils.resolve(response);

@@ -1,5 +1,6 @@
 import type { Agent } from "http";
 import type { CookieJar } from "tough-cookie";
+import type { SessionScheduler } from "./session/scheduler.js";
 
 type UploadEventData = {
     fileUrl: string;
@@ -177,6 +178,7 @@ export type Options = {
     polyfill: typeof fetch;
 
     imageMetadataGetter?: ImageMetadataGetter;
+    scheduler?: SessionScheduler;
 };
 
 const _5_MINUTES = 5 * 60 * 1000;
