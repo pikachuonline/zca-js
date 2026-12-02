@@ -588,7 +588,10 @@ export class Listener extends EventEmitter<ListenerEvents> {
             if (!isCurrentSocket()) return;
             lastInboundAt = Date.now();
             if (!(data instanceof Buffer)) return;
-            this.frameQueue = this.frameQueue.then(() => processFrame(data));
+            // Một khung lỗi (kể cả lỗi ném ra từ hàm báo lỗi) không được làm kẹt cả hàng: các khung sau vẫn phải xử lý.
+            this.frameQueue = this.frameQueue
+                .then(() => processFrame(data))
+                .catch((error) => logger(this.ctx).error("WebSocket frame handler failed:", error));
         };
     }
 

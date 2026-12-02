@@ -1,3 +1,4 @@
+import { AsyncResource } from "node:async_hooks";
 import { ZaloApiError } from "../Errors/ZaloApiError.js";
 
 export type RequestPriority = "high" | "normal" | "low";
@@ -113,7 +114,8 @@ export class SessionScheduler {
         }
 
         return new Promise<T>((resolve, reject) => {
-            const entry: QueueEntry<T> = { priority, fn, resolve, reject, signal };
+            // Việc xếp hàng chạy sau, từ trong việc khác: giữ ngữ cảnh async của người gọi (AsyncLocalStorage, thời hạn).
+            const entry: QueueEntry<T> = { priority, fn: AsyncResource.bind(fn), resolve, reject, signal };
             if (signal) {
                 const onAbort = () => {
                     this.removeEntry(entry as QueueEntry<unknown>);
