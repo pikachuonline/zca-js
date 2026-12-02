@@ -13,6 +13,7 @@ import { FriendEventType } from "./models/FriendEvent.js";
 import { GroupEventType } from "./models/GroupEvent.js";
 import type { API } from "./zalo.js";
 import type { AttachmentSource } from "./models/Attachment.js";
+import { buildClientProfile } from "./session/clientProfile.js";
 
 export const isBun = typeof Bun !== "undefined";
 
@@ -273,31 +274,30 @@ export function decodeAES(secretKey: string, data: string, t = 0): string | null
     }
 }
 
-export function secChHeaders(userAgent?: string): Record<string, string> {
-    const base: Record<string, string> = {
-        "accept-language": "vi-VN,vi;q=0.9,fr-FR;q=0.8,fr;q=0.7,en-US;q=0.6,en;q=0.5",
+export function secChHeaders(userAgent?: string, language?: string): Record<string, string> {
+    const profile = buildClientProfile(userAgent, language);
+    return {
+        "accept-language": profile.acceptLanguage,
+        ...profile.secChHeaders(),
     };
-    if (!userAgent || /chrome|chromium|crios|edg|opr/i.test(userAgent)) {
-        base["sec-ch-ua"] = '"Chromium";v="130", "Google Chrome";v="130", "Not?A_Brand";v="99"';
-        base["sec-ch-ua-mobile"] = "?0";
-        base["sec-ch-ua-platform"] = '"Windows"';
-    }
-    return base;
 }
 
 export async function getDefaultHeaders(ctx: ContextBase, origin: string = "https://chat.zalo.me") {
     if (!ctx.cookie) throw new ZaloApiError("Cookie is not available");
     if (!ctx.userAgent) throw new ZaloApiError("User agent is not available");
 
+    const profile = buildClientProfile(ctx.userAgent, ctx.language);
     return {
         Accept: "application/json, text/plain, */*",
         "Accept-Encoding": "gzip, deflate, br, zstd",
-        "Accept-Language": "en-US,en;q=0.9",
+        "Accept-Language": profile.acceptLanguage,
         "content-type": "application/x-www-form-urlencoded",
         Cookie: await ctx.cookie.getCookieString(origin),
         Origin: "https://chat.zalo.me",
         Referer: "https://chat.zalo.me/",
         "User-Agent": ctx.userAgent,
+        ...profile.secChHeaders(),
+        ...profile.fetchMetadata("cors", origin === "https://chat.zalo.me" ? "same-origin" : "same-site"),
     };
 }
 
@@ -452,6 +452,25 @@ export async function getGifMetaData(ctx: ContextBase, filePath: string) {
     };
 }
 
+const gcmKeyCache = new Map<string, Promise<crypto.webcrypto.CryptoKey>>();
+
+function getGcmDecryptKey(cipherKey: string): Promise<crypto.webcrypto.CryptoKey> {
+    const cached = gcmKeyCache.get(cipherKey);
+    if (cached) return cached;
+    const imported = crypto.subtle
+        .importKey("raw", decodeBase64ToBuffer(cipherKey), { name: "AES-GCM" }, false, ["decrypt"])
+        .catch((err) => {
+            if (gcmKeyCache.get(cipherKey) === imported) gcmKeyCache.delete(cipherKey);
+            throw err;
+        });
+    if (gcmKeyCache.size >= 4) {
+        const oldest = gcmKeyCache.keys().next().value;
+        if (oldest !== undefined) gcmKeyCache.delete(oldest);
+    }
+    gcmKeyCache.set(cipherKey, imported);
+    return imported;
+}
+
 export async function decodeEventData(parsed: Record<string, unknown>, cipherKey?: string) {
     if (typeof parsed.data !== "string")
         throw new ZaloApiError(`Invalid data, expected string but got ${typeof parsed.data}`);
@@ -478,9 +497,7 @@ export async function decodeEventData(parsed: Record<string, unknown>, cipherKey
             };
             const dataSource = decodedBuffer.subarray(32);
 
-            const cryptoKey = await crypto.subtle.importKey("raw", decodeBase64ToBuffer(cipherKey), algorithm, false, [
-                "decrypt",
-            ]);
+            const cryptoKey = await getGcmDecryptKey(cipherKey);
             decryptedBuffer = await crypto.subtle.decrypt(algorithm, cryptoKey, dataSource);
         } else {
             throw new ZaloApiError("Invalid data length or missing cipher key");

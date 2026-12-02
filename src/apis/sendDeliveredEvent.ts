@@ -35,6 +35,15 @@ type MsgInfos = {
     grid?: string; // Optional, any random value works
 };
 
+function toFiniteInt(value: unknown): number {
+    if (typeof value === "number") return Number.isFinite(value) ? Math.trunc(value) : -1;
+    if (typeof value === "string" && /^-?\d+$/.test(value.trim())) {
+        const n = Number(value.trim());
+        return Number.isSafeInteger(n) ? n : -1;
+    }
+    return -1;
+}
+
 export const sendDeliveredEventFactory = apiFactory<SendDeliveredEventResponse>()((api, ctx, utils) => {
     const serviceURL = {
         [ThreadType.User]: utils.makeURL(`${api.zpwServiceMap.chat[0]}/api/message/deliveredv2`),
@@ -75,10 +84,10 @@ export const sendDeliveredEventFactory = apiFactory<SendDeliveredEventResponse>(
                 si: msg.uidFrom,
                 di: msg.idTo === ctx.uid ? "0" : msg.idTo,
                 mt: msg.msgType,
-                st: msg.st || 0 === msg.st ? 0 : -1,
-                at: msg.at || 0 === msg.at ? 0 : -1,
-                cmd: msg.cmd || 0 === msg.cmd ? 0 : -1,
-                ts: parseInt(`${msg.ts}`) || 0 === parseInt(`${msg.ts}`) ? 0 : -1,
+                st: toFiniteInt(msg.st),
+                at: toFiniteInt(msg.at),
+                cmd: toFiniteInt(msg.cmd),
+                ts: toFiniteInt(msg.ts),
             })),
             ...(type === ThreadType.User ? {} : { grid: idTo }),
         };

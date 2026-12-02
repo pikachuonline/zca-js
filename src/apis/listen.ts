@@ -9,6 +9,7 @@ import { ZaloApiError } from "../Errors/ZaloApiError.js";
 import type { ContextSession } from "../context.js";
 import { type SeenMessage, GroupSeenMessage, UserSeenMessage } from "../models/SeenMessage.js";
 import { type DeliveredMessage, UserDeliveredMessage, GroupDeliveredMessage } from "../models/DeliveredMessage.js";
+import { buildClientProfile } from "../session/clientProfile.js";
 
 type UploadEventData = {
     fileUrl: string;
@@ -88,6 +89,8 @@ export class Listener extends EventEmitter<ListenerEvents> {
     private connectionGeneration = 0;
     private stopRequested = false;
     private reconnectTimer?: ReturnType<typeof setTimeout>;
+    private endpointResetTimer?: ReturnType<typeof setTimeout>;
+    private frameQueue: Promise<void> = Promise.resolve();
     private retryCount: Record<
         string,
         {
@@ -174,7 +177,7 @@ export class Listener extends EventEmitter<ListenerEvents> {
         this.onMessageCallback = cb;
     }
 
-    private canRetry(code: CloseReason) {
+    private canRetry(code: CloseReason, jitter = true) {
         if (terminalCloseReasons.has(code)) return false;
         if (!this.ctx.settings.features.socket.close_and_retry_codes.includes(code)) return false;
         const retry = this.retryCount[code];
@@ -182,7 +185,8 @@ export class Listener extends EventEmitter<ListenerEvents> {
 
         const { count, max, times } = retry;
         retry.count++;
-        const retryTime = times[Math.min(count, times.length - 1)];
+        const base = times[Math.min(count, times.length - 1)];
+        const retryTime = jitter ? Math.max(1, Math.round(base * (0.75 + Math.random() * 0.5))) : base;
         logger(this.ctx).verbose(`Retry for code ${code} in ${retryTime}ms (${retry.count}/${max})`);
 
         return retryTime;
@@ -190,20 +194,22 @@ export class Listener extends EventEmitter<ListenerEvents> {
 
     private shouldRotate(code: CloseReason) {
         if (!this.ctx.settings.features.socket.rotate_error_codes.includes(code)) return false;
-        if (this.rotateCount >= this.urls.length - 1) return false;
-
-        return true;
+        return this.urls.length > 1;
     }
 
     private rotateEndpoint() {
-        this.rotateCount++;
+        this.rotateCount = (this.rotateCount + 1) % this.urls.length;
         this.wsURL = makeURL(this.ctx, this.urls[this.rotateCount], {
             t: Date.now(),
         });
         logger(this.ctx).verbose(`Rotating endpoint to ${this.wsURL}`);
     }
 
-    public start({ retryOnClose = false, staleTimeoutMs }: { retryOnClose?: boolean; staleTimeoutMs?: number } = {}) {
+    public start({
+        retryOnClose = false,
+        staleTimeoutMs,
+        jitter = true,
+    }: { retryOnClose?: boolean; staleTimeoutMs?: number; jitter?: boolean } = {}) {
         if (this.ws) throw new ZaloApiError("Already started");
         this.cancelReconnect();
 
@@ -211,11 +217,12 @@ export class Listener extends EventEmitter<ListenerEvents> {
             t: Date.now(),
         });
         this.cookie = this.ctx.cookie!.getCookieStringSync("https://chat.zalo.me");
+        const profile = buildClientProfile(this.userAgent, this.ctx.language);
 
         const ws = new WebSocket(this.wsURL, {
             headers: {
                 "accept-encoding": "gzip, deflate, br, zstd",
-                "accept-language": "en-US,en;q=0.9",
+                "accept-language": profile.acceptLanguage,
                 "cache-control": "no-cache",
                 connection: "Upgrade",
                 host: new URL(this.wsURL).host,
@@ -256,12 +263,12 @@ export class Listener extends EventEmitter<ListenerEvents> {
             this.emit("disconnected", code, reason);
             if (generation !== this.connectionGeneration) return;
 
-            const retry = retryOnClose && !this.stopRequested && this.canRetry(code);
+            const retry = retryOnClose && !this.stopRequested && this.canRetry(code, jitter);
             if (retry) {
                 if (this.shouldRotate(code)) this.rotateEndpoint();
                 this.reconnectTimer = setTimeout(() => {
                     this.reconnectTimer = undefined;
-                    this.start({ retryOnClose: true, staleTimeoutMs });
+                    this.start({ retryOnClose: true, staleTimeoutMs, jitter });
                 }, retry);
             } else {
                 const finalCode = this.stopRequested && !terminalCloseReasons.has(code) ? CloseReason.ManualClosure : code;
@@ -275,12 +282,8 @@ export class Listener extends EventEmitter<ListenerEvents> {
             if (isCurrentSocket()) this.emit("error", event);
         };
 
-        ws.onmessage = async (event) => {
-            const { data } = event;
+        const processFrame = async (data: Buffer) => {
             if (!isCurrentSocket()) return;
-            lastInboundAt = Date.now();
-            if (!(data instanceof Buffer)) return;
-
             try {
                 const [version, cmd, subCmd] = getHeader(data.subarray(0, 4));
                 const dataToDecode = data.subarray(4);
@@ -330,6 +333,16 @@ export class Listener extends EventEmitter<ListenerEvents> {
 
                     if (firstKey) {
                         for (const retryKey in this.retryCount) this.retryCount[retryKey].count = 0;
+                        if (this.endpointResetTimer) clearTimeout(this.endpointResetTimer);
+                        this.endpointResetTimer = undefined;
+                        const resetEndpointMs = this.ctx.settings.features.socket.reset_endpoint ?? 0;
+                        if (this.rotateCount !== 0 && Number.isFinite(resetEndpointMs) && resetEndpointMs > 0) {
+                            this.endpointResetTimer = setTimeout(() => {
+                                this.endpointResetTimer = undefined;
+                                if (isCurrentSocket()) this.rotateCount = 0;
+                            }, resetEndpointMs);
+                            this.endpointResetTimer.unref?.();
+                        }
                     }
                     this.emit("cipher_key", parsed.key);
                     if (firstKey && isCurrentSocket()) this.emit("ready");
@@ -569,6 +582,14 @@ export class Listener extends EventEmitter<ListenerEvents> {
                 if (isCurrentSocket()) this.emit("error", error);
             }
         };
+
+        ws.onmessage = (event) => {
+            const { data } = event;
+            if (!isCurrentSocket()) return;
+            lastInboundAt = Date.now();
+            if (!(data instanceof Buffer)) return;
+            this.frameQueue = this.frameQueue.then(() => processFrame(data));
+        };
     }
 
     public stop() {
@@ -592,14 +613,11 @@ export class Listener extends EventEmitter<ListenerEvents> {
             const encodedData = new TextEncoder().encode(JSON.stringify(payload.data));
             const dataLength = encodedData.length;
 
-            const data = new DataView(Buffer.alloc(4 + dataLength).buffer);
-            data.setUint8(0, payload.version);
-            data.setInt32(1, payload.cmd, true);
-            data.setInt8(3, payload.subCmd);
-
-            encodedData.forEach((e, i) => {
-                data.setUint8(4 + i, e);
-            });
+            const data = Buffer.allocUnsafe(4 + dataLength);
+            data.writeUInt8(payload.version, 0);
+            data.writeUInt16LE(payload.cmd, 1);
+            data.writeUInt8(payload.subCmd, 3);
+            data.set(encodedData, 4);
 
             this.ws.send(data);
         }
@@ -720,8 +738,11 @@ export class Listener extends EventEmitter<ListenerEvents> {
     private reset() {
         this.ws = null;
         this.cipherKey = undefined;
+        this.frameQueue = Promise.resolve();
         if (this.pingInterval) clearInterval(this.pingInterval);
         this.pingInterval = undefined;
+        if (this.endpointResetTimer) clearTimeout(this.endpointResetTimer);
+        this.endpointResetTimer = undefined;
 
         for (const [id, pending] of this.pendingRequests) {
             clearTimeout(pending.timer);
